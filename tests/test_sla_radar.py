@@ -206,3 +206,66 @@ def test_report_escapes_log_content(log):
     html = render_report(log, open_cases, None, SLA)
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;" in html
+
+
+def test_cases_without_a_final_step_can_close_by_inactivity():
+    df = tiny_log()
+    df = df[df["activity"] != "Done"]  # no end activity left
+    with pytest.raises(ValueError, match="closed-after-days"):
+        prepare_event_log(df)
+    log = prepare_event_log(df, closed_after_days=1, snapshot="2026-01-08 09:00")
+    cases = log.cases
+    # A's last event is 5 Jan, B's 7 Jan 10:00 (not yet a day ago), C's 7 Jan 11:00.
+    assert list(cases["complete"]) == [True, False, False]
+
+
+def test_identifier_and_constant_columns_are_ignored():
+    df = tiny_log()
+    df["ticket_ref"] = df["case_id"] + "-" + df.index.astype(str)
+    df["system"] = "erp"
+    df["amount"] = df["case_id"].map({"A": 10, "B": 20, "C": 30})
+    log = prepare_event_log(df)
+    assert set(log.ignored_cols) == {"ticket_ref", "system"}
+    assert log.attribute_cols == ["amount"]
+
+
+def test_xes_reader(tmp_path):
+    from sla_radar.xes import read_xes
+
+    xes = """<?xml version="1.0" encoding="UTF-8"?>
+<log xmlns="http://www.xes-standard.org/">
+  <trace>
+    <string key="concept:name" value="c1"/><float key="Amount" value="12.5"/>
+    <event><string key="concept:name" value="Start"/><string key="org:resource" value="ann"/>
+      <date key="time:timestamp" value="2026-01-05T09:00:00.000+01:00"/></event>
+    <event><string key="concept:name" value="Done"/>
+      <date key="time:timestamp" value="2026-01-06T09:00:00.000+01:00"/></event>
+  </trace>
+  <trace>
+    <string key="concept:name" value="c2"/><float key="Amount" value="40"/>
+    <event><string key="concept:name" value="Start"/>
+      <date key="time:timestamp" value="2026-01-07T09:00:00.000+01:00"/></event>
+  </trace>
+</log>"""
+    path = tmp_path / "log.xes"
+    path.write_text(xes, encoding="utf-8")
+    df = read_xes(path)
+    assert list(df["case_id"]) == ["c1", "c1", "c2"]
+    assert df.loc[0, "resource"] == "ann"
+    assert df["case:Amount"].tolist() == [12.5, 12.5, 40.0]
+    from sla_radar.eventlog import load_event_log
+
+    log = load_event_log(path, end_activities=["Done"])
+    assert log.cases.loc["c1", "duration_hours"] == 24
+    assert log.events["timestamp"].iloc[0] == pd.Timestamp("2026-01-05 08:00")
+
+
+def test_events_after_the_first_end_activity_are_dropped():
+    df = tiny_log()
+    late = pd.DataFrame(
+        [("A", "Archive", "2026-01-09 09:00")], columns=["case_id", "activity", "timestamp"]
+    )
+    log = prepare_event_log(pd.concat([df, late]), end_activities=["Done"])
+    assert log.cases.loc["A", "last_activity"] == "Done"
+    assert log.cases.loc["A", "duration_hours"] == 24
+    assert log.snapshot == pd.Timestamp("2026-01-09 09:00")  # still the latest logged event

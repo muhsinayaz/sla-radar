@@ -20,6 +20,7 @@ from sla_radar.features import (
 
 QUANTILES = (0.1, 0.5, 0.9)
 MAX_CATEGORIES = 100
+MIN_COHORT = 100
 OTHER = "(other)"
 
 
@@ -56,10 +57,21 @@ class SlaModel:
     baseline_default: tuple[float, float] = (0.0, 0.0)
     n_training_cases: int = 0
     interval_margin: float = 0.0
+    training_horizon_hours: float = 0.0
 
     # -- fitting ---------------------------------------------------------------
 
-    def fit(self, log: EventLog, case_ids: pd.Index | None = None) -> SlaModel:
+    def fit(
+        self,
+        log: EventLog,
+        case_ids: pd.Index | None = None,
+        as_of: pd.Timestamp | None = None,
+    ) -> SlaModel:
+        """Fit on the finished cases of ``log`` (optionally only ``case_ids``).
+
+        ``as_of`` is the moment the model is trained at, by default the log's snapshot.
+        """
+        case_ids = self._settled_cohort(log, case_ids, as_of or log.snapshot)
         self.activities = top_activities(log)
         rows = build_training_rows(log, self.activities, seed=self.seed, case_ids=case_ids)
         if rows.empty:
@@ -121,6 +133,31 @@ class SlaModel:
             float(np.average(breach, weights=w)),
         )
         return self
+
+    def _settled_cohort(
+        self, log: EventLog, case_ids: pd.Index | None, as_of: pd.Timestamp
+    ) -> pd.Index:
+        """Finished cases that started long enough ago for slow ones to have finished too.
+
+        Among recently started cases only the quick ones are finished. Training on
+        all finished cases therefore over-represents quick cases and makes the model
+        optimistic. The cohort is limited to cases that started at least one horizon
+        before ``as_of``, where the horizon is the duration that 95% of finished cases
+        stay under. If that leaves too little data, all finished cases are used.
+        """
+        cases = log.cases
+        done = cases[cases["complete"] & (cases["last_event"] <= as_of)]
+        if case_ids is not None:
+            done = done.loc[done.index.intersection(case_ids)]
+        self.training_horizon_hours = 0.0
+        if len(done) < 2 * MIN_COHORT:
+            return done.index
+        horizon = float(done["duration_hours"].quantile(0.95))
+        settled = done[done["start"] <= as_of - pd.Timedelta(hours=horizon)]
+        if len(settled) < max(MIN_COHORT, 0.3 * len(done)):
+            return done.index
+        self.training_horizon_hours = horizon
+        return settled.index
 
     def _conformal_margin(self, X, y, w, case_of_row: pd.Series, params: dict) -> float:
         """How much to widen the p10-p90 range so that it holds about 80% of outcomes.

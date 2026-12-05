@@ -43,12 +43,15 @@ def _stage(prefix_len: pd.Series) -> pd.Series:
 def evaluate(log: EventLog, sla_hours: float, test_share: float = 0.25, seed: int = 0) -> dict:
     """Fit on the earlier cases, score the later ones, and return the metrics."""
     train_ids, test_ids, info = temporal_split(log, test_share)
-    model = SlaModel(sla_hours=sla_hours, seed=seed).fit(log, case_ids=train_ids)
+    model = SlaModel(sla_hours=sla_hours, seed=seed).fit(
+        log, case_ids=train_ids, as_of=pd.Timestamp(info["cutoff"])
+    )
     rows = build_training_rows(log, model.activities, seed=seed + 1, case_ids=test_ids)
     # Score the way the model is used: at arbitrary moments while a case is waiting,
     # each moment weighted by how long the wait lasted (see sla_radar.features).
     rows = rows[rows["idle_hours"] > 0].reset_index(drop=True)
     w = rows["weight"].to_numpy()
+    info["train_cases_used"] = model.n_training_cases
     pred = model.predict_rows(rows)
     base = model.predict_baseline(rows)
 
@@ -160,8 +163,11 @@ def backtest(log: EventLog, sla_hours: float, snapshots: int = 8, seed: int = 0)
     for moment in moments:
         past = prepare_event_log(
             log.events[log.events[TIME] <= moment],
-            end_activities=log.end_activities,
+            end_activities=log.end_activities or None,
             snapshot=moment,
+            closed_after_days=(
+                None if log.closed_after_hours is None else log.closed_after_hours / 24
+            ),
         )
         pred = SlaModel(sla_hours=sla_hours, seed=seed).fit(past).predict_open(past)
         pred = pred[pred[CASE].isin(done.index)].copy()

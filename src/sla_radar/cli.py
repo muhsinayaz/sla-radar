@@ -26,6 +26,11 @@ def _add_log_args(p: argparse.ArgumentParser) -> None:
         help="comma separated activities that finish a case (default: inferred from the log)",
     )
     p.add_argument(
+        "--closed-after-days",
+        type=float,
+        help="also treat a case as finished when it had no event for this many days",
+    )
+    p.add_argument(
         "--snapshot", help="'now' for the log, e.g. 2026-03-01T09:00 (default: last event)"
     )
 
@@ -40,21 +45,28 @@ def _load(args: argparse.Namespace) -> EventLog:
         resource_col=args.resource_col,
         end_activities=ends,
         snapshot=args.snapshot,
+        closed_after_days=args.closed_after_days,
     )
     cases = log.cases
     print(
         f"{len(log.events):,} events, {len(cases):,} cases "
         f"({int(cases['complete'].sum()):,} finished, {int((~cases['complete']).sum()):,} open). "
-        f"End activities: {', '.join(log.end_activities)}",
+        f"End activities: {', '.join(log.end_activities) or '(none)'}",
         file=sys.stderr,
     )
+    if log.ignored_cols:
+        print(
+            f"Ignored identifier-like or constant columns: {', '.join(log.ignored_cols)}",
+            file=sys.stderr,
+        )
     return log
 
 
 def _print_summary(ev: dict) -> None:
     rt, br, split = ev["remaining_time"], ev["breach"], ev["split"]
     print(
-        f"Trained on {split['train_cases']} cases, tested on {split['test_cases']} later cases "
+        f"Trained on {split['train_cases_used']} cases, "
+        f"tested on {split['test_cases']} later cases "
         f"({split['dropped_cases']} running across the cutoff were left out)."
     )
     print(
